@@ -67,6 +67,10 @@ on:
 #   IMAGE_<NAME> variables exported by the deploy job. Without that file the
 #   template deploys a single Spring Boot app service.
 
+concurrency:
+  group: acr-deploy-${{ vars.LUMINA_RPC_IMAGE_NAME || 'wangshun_build/lumina-rpc' }}
+  queue: max
+
 env:
   ALIYUN_ACR_REGISTRY: ${{ vars.ALIYUN_ACR_REGISTRY }}
   ALIYUN_ACR_USERNAME: ${{ vars.ALIYUN_ACR_USERNAME }}
@@ -306,10 +310,15 @@ jobs:
           git fetch --depth 1 origin "$WORKFLOW_REF"
           if git cat-file -e "FETCH_HEAD:deploy/prod-services.yaml" 2>/dev/null; then
             git checkout FETCH_HEAD -- deploy/prod-services.yaml
-            git cat-file -e "FETCH_HEAD:deploy/acr-retention.py" 2>/dev/null               && git checkout FETCH_HEAD -- deploy/acr-retention.py               || echo "(no acr-retention.py on workflow branch)"
             echo "deploy/prod-services.yaml forced from origin/$WORKFLOW_REF"
           else
             echo "workflow branch has no deploy/prod-services.yaml; using deploy_ref copy if present"
+          fi
+          if git cat-file -e "${{ github.sha }}:deploy/acr-retention.py" 2>/dev/null; then
+            git checkout "${{ github.sha }}" -- deploy/acr-retention.py
+          else
+            git fetch --depth 1 origin "${{ github.sha }}"
+            git checkout FETCH_HEAD -- deploy/acr-retention.py
           fi
 
       - name: Deploy from Aliyun ACR
@@ -544,48 +553,45 @@ jobs:
           fi
           if [[ -n "$APP_TARGET" ]]; then
             docker compose --project-name "$PROJECT_NAME" "${COMPOSE_FILES[@]}" \
-              up -d --remove-orphans "$APP_TARGET"
+              up -d --wait --wait-timeout 300 --remove-orphans "$APP_TARGET"
           else
             docker compose --project-name "$PROJECT_NAME" "${COMPOSE_FILES[@]}" \
               up -d --wait --wait-timeout 300 --remove-orphans
           fi
           docker compose --project-name "$PROJECT_NAME" "${COMPOSE_FILES[@]}" ps
 
-          cleanup_repository_images() {
-            local repository="$1"
-            shift
-            local keep_refs=("$@")
-            local stale_refs=()
-
-            mapfile -t stale_refs < <(
-              docker image ls "$repository" --format '{{.Repository}}:{{.Tag}}' |
-              grep -Fvx -e "${keep_refs[@]}" -e "" |
-              grep -v ':<none>$' |
-              sort -u || true
-            )
-
-            if (( ${#stale_refs[@]} > 0 )); then
-              printf 'Removing old project images from %s:\n' "$repository"
-              printf '  %s\n' "${stale_refs[@]}"
-              docker image rm -f "${stale_refs[@]}"
-            fi
-          }
-
-          cleanup_repository_images "$ACR_REPOSITORY" ${IMAGE_REFS+"${IMAGE_REFS[@]}"}
+          protected_ids="$(docker image inspect --format '{{.Id}}' "${IMAGE_REFS[@]}")"
+          container_ids="$(docker container ls -aq)"
+          if [[ -n "$container_ids" ]]; then
+            mapfile -t containers <<< "$container_ids"
+            protected_ids+=$'\n'"$(docker container inspect --format '{{.Image}}' "${containers[@]}")"
+          fi
+          project_images="$(docker image ls "$ACR_REPOSITORY" --no-trunc --format '{{.Repository}}:{{.Tag}} {{.ID}}')"
+          while read -r ref id; do
+            [[ "${ref%:*}" == "$ACR_REPOSITORY" ]] || continue
+            grep -Fxq -- "$id" <<< "$protected_ids" && continue
+            tag="${ref##*:}"
+            for current_ref in "${IMAGE_REFS[@]}"; do
+              prefix="${current_ref##*:}"
+              prefix="${prefix%"$IMAGE_TAG"}"
+              if [[ "$tag" == "$prefix"* && "${tag#"$prefix"}" =~ ^([0-9a-f]{40}|latest)$ ]]; then
+                docker image rm "$ref"
+                break
+              fi
+            done
+          done <<< "$project_images"
           docker image prune -f \
             --filter "label=org.opencontainers.image.source=https://github.com/${{ github.repository }}"
 
           echo "Deployment completed:"
           printf '  %s\n' "${IMAGE_REFS[@]}"
-      - name: ACR retention (keep newest N versions per image)
+      - name: Remove old ACR versions
         if: success()
         shell: bash
         env:
           ALIYUN_ACR_PASSWORD: ${{ secrets.ALIYUN_ACR_PASSWORD }}
-          ACR_KEEP_VERSIONS: ${{ vars.ACR_KEEP_VERSIONS || '5' }}
         run: |
           set -euo pipefail
-          command -v python3 >/dev/null 2>&1 || { echo "python3 missing; skip retention"; exit 0; }
           python3 "$GITHUB_WORKSPACE/deploy/acr-retention.py"
 
       - name: Dump unhealthy containers on failure

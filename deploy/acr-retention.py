@@ -1,12 +1,11 @@
 #!/usr/bin/env python3
-"""ACR retention: keep the newest N sha-tagged versions per image.
+"""Delete previous SHA-tagged manifests after a successful deployment.
 
-Never deleted: *latest tags, the currently deployed sha tag, and any tag
-whose shape does not match <prefix><40-hex> (unknown-shape safety).
+Protect the deployed version, latest aliases, and all unmanaged tags.
 
 Env:
   ALIYUN_ACR_REGISTRY / ALIYUN_ACR_IMAGE_NAME / ALIYUN_ACR_USERNAME /
-  ALIYUN_ACR_PASSWORD / IMAGE_TAG / DEPLOY_IMAGES (JSON) / ACR_KEEP_VERSIONS
+  ALIYUN_ACR_PASSWORD / IMAGE_TAG / DEPLOY_IMAGES or ACR_TAG_PREFIXES (JSON)
 """
 import base64
 import json
@@ -18,6 +17,7 @@ import urllib.parse
 import urllib.request
 
 ACCEPT = ("application/vnd.docker.distribution.manifest.v2+json, "
+          "application/vnd.docker.distribution.manifest.list.v2+json, "
           "application/vnd.oci.image.manifest.v1+json, "
           "application/vnd.oci.image.index.v1+json")
 
@@ -52,17 +52,18 @@ def main():
     repo = os.environ["ALIYUN_ACR_IMAGE_NAME"]
     user = os.environ["ALIYUN_ACR_USERNAME"]
     pw = os.environ["ALIYUN_ACR_PASSWORD"]
-    keep = int(os.environ.get("ACR_KEEP_VERSIONS", "5"))
     cur = os.environ["IMAGE_TAG"]
+    if not re.fullmatch(r"[0-9a-f]{40}", cur):
+        raise ValueError("IMAGE_TAG must be a full Git SHA")
     specs = json.loads(os.environ.get("DEPLOY_IMAGES")
-                       or '[{"name":"app","dockerfile":"./Dockerfile","tag_prefix":""}]')
-    # explicit tag_prefix wins ("" = no prefix, single-image); absent -> image name
-    prefixes = [s["tag_prefix"] if "tag_prefix" in s else s["name"] for s in specs]
+                       or '[{"name":"app"}]')
+    prefixes = json.loads(os.environ["ACR_TAG_PREFIXES"]) if "ACR_TAG_PREFIXES" in os.environ else [
+        spec.get("tag_prefix") or spec["name"] for spec in specs
+    ]
 
     try:
         urllib.request.urlopen(f"https://{reg}/v2/", timeout=20)
-        print("retention: registry returned 200 without auth challenge; abort")
-        return 0
+        raise RuntimeError("retention: registry returned 200 without auth challenge")
     except urllib.error.HTTPError as e:
         www = e.headers.get("WWW-Authenticate", "")
     realm = re.search(r'realm="([^"]+)"', www).group(1)
@@ -88,35 +89,56 @@ def main():
                                      headers=headers, method=method)
         return urllib.request.urlopen(req, timeout=30)
 
-    tags = json.load(call("tags/list")).get("tags") or []
-    groups, keep_fixed = classify(tags, prefixes)
+    tags = set()
+    path = "tags/list?n=100"
+    visited = set()
+    while path:
+        if path in visited:
+            raise RuntimeError("retention: repeated tag list page")
+        visited.add(path)
+        with call(path) as response:
+            tags.update(json.load(response).get("tags") or [])
+            link = response.headers.get("Link")
+        path = ""
+        if link:
+            match = re.search(r'<([^>]+)>\s*;\s*rel="next"', link)
+            if not match:
+                raise RuntimeError("retention: invalid tag pagination link")
+            query = urllib.parse.urlsplit(match.group(1)).query
+            if "last" not in urllib.parse.parse_qs(query):
+                raise RuntimeError("retention: missing pagination cursor")
+            path = f"tags/list?{query}"
 
-    def created(t):
-        try:
-            man = json.load(call(f"manifests/{t}"))
-            d = man.get("config", {}).get("digest")
-            if d:
-                return json.load(call(f"blobs/{d}")).get("created", "")
-        except Exception:
-            pass
-        return ""
+    groups, fixed = classify(sorted(tags), prefixes)
+    digests = {}
+    for tag in sorted(tags):
+        with call(f"manifests/{tag}") as response:
+            digest = response.headers.get("Docker-Content-Digest", "")
+        if not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
+            raise RuntimeError(f"retention: missing or invalid manifest digest for {tag}")
+        digests[tag] = digest
 
-    deleted = 0
-    for p, lst in groups.items():
-        current = f"{p}{cur}"
-        rest = [t for t in lst if t != current]
-        ranked = sorted(((created(t), t) for t in rest), reverse=True)
-        for _, t in ranked[keep:]:
-            try:
-                dig = call(f"manifests/{t}").headers.get("Docker-Content-Digest")
-                if dig:
-                    call(f"manifests/{dig}", method="DELETE")
-                    print(f"retention: deleted {t}")
-                    deleted += 1
-            except Exception as e:
-                print(f"retention: keep {t} ({type(e).__name__})")
-    print(f"retention: deleted={deleted}; kept newest {keep} per image, "
-          f"current sha, and fixed tags {keep_fixed}")
+    protected = {digests[tag] for tag in fixed}
+    for prefix in groups:
+        current = f"{prefix}{cur}"
+        latest = f"{prefix}latest"
+        if current not in digests or digests.get(latest) != digests[current]:
+            raise RuntimeError(f"retention: deployed tag {current} does not match {latest}")
+        protected.add(digests[current])
+
+    stale = {}
+    for prefix, versions in groups.items():
+        for tag in versions:
+            digest = digests[tag]
+            if digest not in protected:
+                stale.setdefault(digest, []).append(tag)
+            elif tag != f"{prefix}{cur}":
+                print(f"retention: keeping {tag} because its digest is still referenced")
+
+    for digest, versions in stale.items():
+        with call(f"manifests/{digest}", method="DELETE"):
+            print(f"retention: deleted {', '.join(versions)}")
+    print(f"retention: deleted {len(stale)} old manifests; kept the deployed versions")
     return 0
 
 
