@@ -7,15 +7,15 @@ spring:
 
   # 数据库配置
   datasource:
-    url: ${MYSQL_URL:jdbc:mysql://localhost:3306/lumina?useUnicode=true&characterEncoding=utf-8&useSSL=false&serverTimezone=Asia/Shanghai&connectTimeout=30000&socketTimeout=60000&allowPublicKeyRetrieval=true}
-    username: ${MYSQL_USER:lumina}
-    password: ${MYSQL_PASSWORD:${DB_PASS:}}
+    url: ${LUMINA_RPC_MYSQL_URL:jdbc:mysql://${LUMINA_RPC_MYSQL_HOST:localhost}:${LUMINA_RPC_MYSQL_PORT:3306}/${LUMINA_RPC_MYSQL_DATABASE:lumina}?useUnicode=true&characterEncoding=utf-8&useSSL=false&serverTimezone=Asia/Shanghai&connectTimeout=30000&socketTimeout=60000&allowPublicKeyRetrieval=true}
+    username: ${LUMINA_RPC_MYSQL_USERNAME:lumina}
+    password: ${LUMINA_RPC_MYSQL_PASSWORD:}
     driver-class-name: com.mysql.cj.jdbc.Driver
     hikari:
       connection-timeout: 30000
       validation-timeout: 5000
       max-lifetime: 600000
-      maximum-pool-size: ${MYSQL_POOL_SIZE:10}
+      maximum-pool-size: ${LUMINA_RPC_MYSQL_POOL_SIZE:10}
       minimum-idle: 2
 
   # Flyway 数据库版本管理
